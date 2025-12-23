@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Lancer — Interactive Sector Map (Multiple Hex Grids + Labels + Size Presets)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin=""/>
+  <style>
+    html,body{height:100%;margin:0}
+    #map{width:100%;height:100vh;background:radial-gradient(circle at 20% 10%, #08111a 0%, #000814 25%, #00030a 100%)}
+    .control-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .btn{background:#2b2b2b;color:#fff;padding:6px 8px;border-radius:6px;cursor:pointer;font-family:system-ui;font-size:13px}
+    .panel{background:rgba(255,255,255,0.95);padding:10px;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,0.15)}
+    .planet-thumb{width:96px;height:96px;border-radius:6px;object-fit:cover;border:1px solid #ddd}
+    .hex-label{font-size:12px;color:#fff;background:rgba(8,12,20,0.75);padding:2px 6px;border-radius:6px;border:1px solid rgba(255,255,255,0.06);text-shadow:0 1px 2px rgba(0,0,0,0.9);font-weight:600}
+    .leaflet-container *{box-sizing:border-box}
+    .legend{font-size:12px;margin-top:8px}
+    .legend-item{display:flex;align-items:center;gap:8px;margin-bottom:4px}
+    .legend-swatch{width:20px;height:20px;border-radius:50%;background:#8ad;border:1px solid #222}
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div style="position: absolute; left: 12px; top:12px; z-index: 1000;">
+    <div class="panel">
+      <div class="control-row" style="margin-bottom:6px">
+        <div class="btn" id="masterToggle">Toggle All Grids</div>
+        <div class="btn" id="toggleLarge">Large Grid</div>
+        <div class="btn" id="toggleMed">Medium Grid</div>
+        <div class="btn" id="toggleSmall">Small Grid</div>
+        <div class="btn" id="toggleLabels">Toggle Labels</div>
+      </div>
+      <div class="control-row" style="margin-bottom:6px">
+        <div class="btn" id="exportJSON">Download JSON</div>
+        <label class="btn" style="display:inline-block">Load JSON<input id="importFile" type="file" accept="application/json" style="display:none"/></label>
+        <div class="btn" id="fitTo">Fit to markers</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+        <input id="search" placeholder="Search planet..." style="padding:6px;border-radius:6px;border:1px solid #ccc;font-size:13px" />
+      </div>
+      <div style="margin-top:4px;font-size:12px;color:#333;max-width:360px">Tip: use the grid toggles to show only the grid density you want. Labels are only shown for the large grid (to reduce clutter) and can be toggled independently. Click the map to add a planet.</div>
+
+      <div class="legend">
+        <strong>Size presets</strong>
+        <div class="legend-item"><div class="legend-swatch" style="transform:scale(0.6)"></div> Moon (32)</div>
+        <div class="legend-item"><div class="legend-swatch" style="transform:scale(1)"></div> Planet (48)</div>
+        <div class="legend-item"><div class="legend-swatch" style="transform:scale(1.6)"></div> Capital (80)</div>
+        <div class="legend-item"><div class="legend-swatch" style="transform:scale(2)"></div> Station (96)</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script>
+    // Multi-grid sector map with size presets & easy resize UI
+
+    const MAP_WIDTH = 5000;
+    const MAP_HEIGHT = 3200;
+
+    // Hex sizes for three layers
+    const HEX_LARGE = 300;
+    const HEX_MED = 140;
+    const HEX_SMALL = 60;
+
+    // Size presets
+    const SIZE_PRESETS = {
+      '1': {name: 'Moon', size: 32},
+      '2': {name: 'Planet', size: 48},
+      '3': {name: 'Capital', size: 80},
+      '4': {name: 'Station', size: 96}
+    };
+
+    function presetNameFromSize(sz){
+      for(const k in SIZE_PRESETS) if(SIZE_PRESETS[k].size === sz) return SIZE_PRESETS[k].name;
+      return null;
+    }
+
+    // Label frequency for large grid: show label for every Nth hex to reduce clutter
+    const LARGE_LABEL_STEP = 2; // 1 = label all, 2 = every other, etc.
+
+    // Initial toggle states
+    let masterOn = true;
+    let largeOn = true;
+    let medOn = true;
+    let smallOn = false;
+    let labelsOn = true;
+
+    // Sample planets (now include size)
+    let planets = [
+      { id: makeId(), name: 'Kobold-3B', faction: 'Independent', x: 1500, y: 1200, size: 40, tags: ['industrial','colony'], notes: 'Small mining colony. Frequent skirmishes with pirates.', img: makeSampleSVG('K3B') },
+      { id: makeId(), name: 'Asteron Prime', faction: 'UNSC-Style', x: 2400, y: 1800, size: 80, tags: ['capital','naval'], notes: 'Huge orbital shipyards; heavy defense grid.', img: makeSampleSVG('AP') },
+      { id: makeId(), name: 'Vantage Station', faction: 'Mercs', x: 3200, y: 900, size: 48, tags: ['station','neutral'], notes: 'Waystation and black market hub.', img: makeSampleSVG('VS') }
+    ];
+
+    // Mapping helpers (linear mapping to lat/lng)
+    function toLatLng(x,y){
+      const lat = (y / MAP_HEIGHT - 0.5) * 180;
+      const lng = (x / MAP_WIDTH - 0.5) * 360;
+      return L.latLng(lat, lng);
+    }
+    function fromLatLng(latlng){
+      const x = (latlng.lng / 360 + 0.5) * MAP_WIDTH;
+      const y = (latlng.lat / 180 + 0.5) * MAP_HEIGHT;
+      return { x: Math.round(x), y: Math.round(y) };
+    }
+
+    // Init map
+    const map = L.map('map', { minZoom: -2, maxZoom: 2, zoomControl: true });
+    const southWest = toLatLng(0, MAP_HEIGHT);
+    const northEast = toLatLng(MAP_WIDTH, 0);
+    const bounds = L.latLngBounds(southWest, northEast);
+    map.setView(bounds.getCenter(), 0);
+    map.setMaxBounds(bounds);
+    L.tileLayer('', { pane: 'tilePane' }).addTo(map);
+
+    // Layers for each grid and for labels
+    const largeLayer = L.layerGroup().addTo(map);
+    const medLayer = L.layerGroup().addTo(map);
+    const smallLayer = L.layerGroup(); // start off
+    const labelLayer = L.layerGroup().addTo(map);
+
+    function hexPolygon(cx, cy, r){
+      const pts = [];
+      for(let i=0;i<6;i++){
+        const angle = Math.PI/180 * (60*i - 30);
+        const px = cx + r * Math.cos(angle);
+        const py = cy + r * Math.sin(angle);
+        pts.push([px,py]);
+      }
+      return pts;
+    }
+
+    function drawGridFor(size, targetLayer, addLabels=false, labelStep=1){
+      targetLayer.clearLayers();
+      if(addLabels) labelLayer.clearLayers();
+      const width = Math.sqrt(3)*size;
+      const height = 2*size;
+      const horiz = width;
+      const vert = height * 0.75;
+
+      let labelIndex = 0;
+      for(let y = -size; y <= MAP_HEIGHT + size; y += vert){
+        let rowIndex = Math.round(y / vert);
+        for(let x = -size; x <= MAP_WIDTH + size; x += horiz){
+          const cx = x + ((rowIndex % 2) ? (horiz/2) : 0);
+          const cy = y;
+          const latlngs = hexPolygon(cx, cy, size).map(p => toLatLng(p[0], p[1]));
+          const poly = L.polygon(latlngs, {color: '#8ea6c6', weight: 1, opacity: 0.12, interactive:false});
+          targetLayer.addLayer(poly);
+
+          if(addLabels){
+            if((labelIndex % labelStep) === 0){
+              const labelText = `X:${Math.round(cx)} Y:${Math.round(cy)}`;
+              const labelIcon = L.divIcon({className: 'hex-label', html: `<div>${labelText}</div>`, iconSize: [90,24], iconAnchor:[45,12]});
+              const lbl = L.marker(toLatLng(cx, cy), {icon: labelIcon, interactive:false});
+              labelLayer.addLayer(lbl);
+            }
+            labelIndex++;
+          }
+        }
+      }
+    }
+
+    // Draw initial grids
+    function refreshGrids(){
+      if(largeOn && masterOn){ drawGridFor(HEX_LARGE, largeLayer, labelsOn, LARGE_LABEL_STEP); } else { largeLayer.clearLayers(); }
+      if(medOn && masterOn){ drawGridFor(HEX_MED, medLayer, false); } else { medLayer.clearLayers(); }
+      if(smallOn && masterOn){ drawGridFor(HEX_SMALL, smallLayer, false); if(!map.hasLayer(smallLayer)) map.addLayer(smallLayer); } else { smallLayer.clearLayers(); if(map.hasLayer(smallLayer)) map.removeLayer(smallLayer); }
+      if(!labelsOn) labelLayer.clearLayers();
+    }
+
+    refreshGrids();
+
+    // UI hooks for toggles
+    document.getElementById('masterToggle').onclick = ()=>{ masterOn = !masterOn; refreshGrids(); };
+    document.getElementById('toggleLarge').onclick = ()=>{ largeOn = !largeOn; refreshGrids(); };
+    document.getElementById('toggleMed').onclick = ()=>{ medOn = !medOn; refreshGrids(); };
+    document.getElementById('toggleSmall').onclick = ()=>{ smallOn = !smallOn; refreshGrids(); };
+    document.getElementById('toggleLabels').onclick = ()=>{ labelsOn = !labelsOn; refreshGrids(); };
+
+    // Planet markers & popups
+    const markerLayer = L.layerGroup().addTo(map);
+    const markers = {};
+
+    function makePlanetMarker(p){
+      const size = p.size || 48; // visual diameter in pixels
+      const el = document.createElement('div');
+      // SVG uses viewBox 0..48 so it scales cleanly with different pixel sizes
+      el.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">`+
+                     `<defs><linearGradient id="g${p.id}" x1="0" x2="1"><stop offset="0" stop-color="#8ad"/><stop offset="1" stop-color="#235"/></linearGradient></defs>`+
+                     `<circle cx="24" cy="24" r="18" fill="url(#g${p.id})" stroke="#222" stroke-width="2"/></svg>`;
+      const icon = L.divIcon({className:'planet-icon', html:el.innerHTML, iconSize:[size,size], iconAnchor:[size/2,size/2]});
+      const marker = L.marker(toLatLng(p.x,p.y), {icon: icon});
+      marker.bindPopup(makePlanetPopupHTML(p), {maxWidth:420});
+      marker.on('popupopen', ()=> setupPopupEvents(p, marker));
+      return marker;
+    }
+
+    function makePlanetPopupHTML(p){
+      const preset = presetNameFromSize(p.size) || '';
+      const sizeLine = preset ? `${p.size} px — ${preset}` : `${p.size} px`;
+      return `
+        <div style="display:flex;gap:10px">
+          <img src="${p.img}" class="planet-thumb" alt="thumb"/>
+          <div style="flex:1">
+            <h3 style="margin:0 0 6px 0">${escapeHtml(p.name)}</h3>
+            <div style="font-size:12px;margin-bottom:6px"><strong>Faction:</strong> ${escapeHtml(p.faction || '—')}</div>
+            <div style="font-size:12px;margin-bottom:6px"><strong>Tags:</strong> ${escapeHtml((p.tags||[]).join(', '))}</div>
+            <div style="font-size:12px;margin-bottom:8px">${escapeHtml(p.notes||'No notes')}</div>
+            <div style="font-size:12px;margin-bottom:8px"><strong>Coords:</strong> X: ${p.x}  Y: ${p.y}</div>
+            <div style="font-size:12px;margin-bottom:8px"><strong>Visual size:</strong> ${sizeLine}</div>
+            <div style="display:flex;gap:6px">
+              <button class="btn" data-action="edit">Edit</button>
+              <button class="btn" data-action="delete">Delete</button>
+              <button class="btn" data-action="copy">Copy JSON</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function setupPopupEvents(p, marker){
+      const popup = marker.getPopup();
+      setTimeout(()=>{
+        const container = popup.getElement();
+        if(!container) return;
+        container.querySelectorAll('button[data-action]').forEach(btn=>{
+          btn.addEventListener('click', ()=>{
+            const a = btn.getAttribute('data-action');
+            if(a === 'delete'){
+              if(confirm('Delete planet "' + p.name + '"?')){ planets = planets.filter(pp=>pp.id!==p.id); map.closePopup(); renderPlanets(); }
+            } else if(a === 'edit'){ openEditForm(p, marker); }
+            else if(a === 'copy'){ navigator.clipboard.writeText(JSON.stringify(p, null, 2)).then(()=>alert('Copied JSON to clipboard')); }
+          });
+        });
+      },50);
+    }
+
+    function renderPlanets(){
+      markerLayer.clearLayers();
+      Object.keys(markers).forEach(k=>delete markers[k]);
+      planets.forEach(p => { const mk = makePlanetMarker(p); markers[p.id]=mk; markerLayer.addLayer(mk); });
+    }
+
+    function chooseSizePrompt(def){
+      const promptText = `Choose size preset or enter a custom number:
+1) Moon (32)
+2) Planet (48)
+3) Capital (80)
+4) Station (96)
+Enter 1-4 or a pixel number:`;
+      const ans = prompt(promptText, '2');
+      if(!ans) return def || 48;
+      const v = ans.trim();
+      if(SIZE_PRESETS[v]) return SIZE_PRESETS[v].size;
+      const n = parseInt(v);
+      if(!isNaN(n) && n>0) return n;
+      return def || 48;
+    }
+
+    function openEditForm(p, marker){
+      const name = prompt('Planet name:', p.name) || p.name;
+      const faction = prompt('Faction (optional):', p.faction || '') || p.faction;
+      const size = chooseSizePrompt(p.size || 48) || p.size || 48;
+      const tags = prompt('Tags (comma separated):', (p.tags||[]).join(', ')) || (p.tags||[]).join(', ');
+      const notes = prompt('Notes:', p.notes || '') || p.notes;
+      p.name = name; p.faction = faction; p.size = size; p.tags = tags.split(',').map(s=>s.trim()).filter(Boolean); p.notes = notes;
+      renderPlanets(); if(marker) marker.openPopup();
+    }
+
+    map.on('click', function(e){
+      const pos = fromLatLng(e.latlng);
+      const name = prompt('New planet name (cancel to abort)'); if(!name) return;
+      const faction = prompt('Faction (optional)') || '';
+      const size = chooseSizePrompt(48);
+      const notes = prompt('Brief notes (optional)') || '';
+      const newP = {id: makeId(), name, faction, x: Math.round(pos.x), y: Math.round(pos.y), size, tags: [], notes, img: makeSampleSVG(name.slice(0,3))};
+      planets.push(newP); renderPlanets(); setTimeout(()=>{ markers[newP.id].openPopup(); }, 200);
+    });
+
+    // Export/import
+    document.getElementById('exportJSON').onclick = ()=>{
+      const data = JSON.stringify({meta:{generated: new Date().toISOString(), map:{width:MAP_WIDTH,height:MAP_HEIGHT,hexes:[HEX_LARGE,HEX_MED,HEX_SMALL]}}, planets}, null, 2);
+      const blob = new Blob([data], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = 'sector_map.json'; document.body.appendChild(a); a.click(); a.remove();
+    };
+    document.getElementById('importFile').addEventListener('change', (ev)=>{
+      const f = ev.target.files[0]; if(!f) return; const reader = new FileReader();
+      reader.onload = (e)=>{ try{ const parsed = JSON.parse(e.target.result); if(parsed.planets) planets = parsed.planets; alert('Loaded ' + planets.length + ' planets'); renderPlanets(); } catch(err){ alert('Failed to load JSON: ' + err.message); } };
+      reader.readAsText(f); ev.target.value = '';
+    });
+
+    document.getElementById('fitTo').onclick = ()=>{ if(planets.length === 0) return map.fitBounds(bounds); const latlngs = planets.map(p=>toLatLng(p.x,p.y)); map.fitBounds(L.latLngBounds(latlngs), {padding:[80,80]}); };
+
+    document.getElementById('search').addEventListener('input', (e)=>{ const q = e.target.value.trim().toLowerCase(); if(!q){ renderPlanets(); return; } markerLayer.clearLayers(); planets.filter(p => (p.name + ' ' + (p.tags||[]).join(' ') + ' ' + (p.faction|| '') + ' ' + (p.notes||'')).toLowerCase().includes(q)).forEach(p=> markerLayer.addLayer(makePlanetMarker(p))); });
+
+    // Initial draw
+    refreshGrids();
+    renderPlanets();
+
+    // small helpers
+    function makeId(){ return 'p_' + Math.random().toString(36).slice(2,9); }
+    function makeSampleSVG(text){ const t = escapeHtml(text); const svg = `data:image/svg+xml;utf8,` + encodeURIComponent(`
+        <svg xmlns='http://www.w3.org/2000/svg' width='256' height='256'><defs><linearGradient id='g' x1='0' x2='1'><stop offset='0' stop-color='#446'/><stop offset='1' stop-color='#88a'/></linearGradient></defs><rect width='100%' height='100%' fill='black' /><circle cx='128' cy='96' r='84' fill='url(#g)' opacity='0.95'/><text x='128' y='188' font-size='48' font-family='Arial' fill='#fff' text-anchor='middle'>${t}</text></svg>
+      `); return svg; }
+    function escapeHtml(s){ return (s+'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'); }
+
+    // Expose a small debug object on window for advanced tweaking from console
+    window._sectorMap = {refreshGrids, drawGridFor, settings:()=>({masterOn,largeOn,medOn,smallOn,labelsOn}), layers:{largeLayer,medLayer,smallLayer,labelLayer}};
+
+    console.log('Sector map loaded — size presets are available when adding or editing a planet.');
+  </script>
+</body>
+</html>
